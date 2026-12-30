@@ -55,7 +55,7 @@ After the first run has created `.venv`:
 # macOS / Linux
 .venv/bin/python -m pip install pytest
 .venv/bin/python -m pytest
-
+```
 
 The tests check the wire format against the vectors upstream publishes for its own apps, and run meshes of several simulated nodes.
 
