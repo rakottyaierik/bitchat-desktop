@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from . import protocol as p
 from .noise import NoiseError, Sessions
 from .protocol import Packet
-from .sync import GossipStore, decode_request
+from .sync import FragmentRepair, SeenLog, decode_request
 
 log = logging.getLogger("bitchat.mesh")
 
@@ -50,7 +50,10 @@ class Link:
         self.role, self.address = role, address
         self.limit = limit
         self.peer: bytes | None = None
+        self.joined = 0.0  # when that peer appeared on this link
         self.closed = False
+        self.packets_in = self.packets_out = self.bytes_in = self.bytes_out = self.errors = 0
+        self.last_in = 0.0
         self.assembler = p.StreamAssembler()
         self._write = write
         self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue(2000)
@@ -68,12 +71,19 @@ class Link:
             bulk, _, frame = await self._queue.get()
             try:
                 await self._write(frame)
+                self.packets_out += 1
+                self.bytes_out += len(frame)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                self.errors += 1
                 log.info("link %d write failed: %s", self.id, e)
             if bulk:
                 await asyncio.sleep(0.025)
+
+    @property
+    def queued(self) -> int:
+        return self._queue.qsize()
 
     def close(self) -> None:
         self.closed = True
@@ -87,6 +97,9 @@ class Peer:
     noise_key: bytes
     signing_key: bytes
     last_seen: float = 0.0
+    neighbors: tuple[bytes, ...] = ()  # who they say they are connected to
+    via: bytes | None = None  # who passed on their latest announcement; None if direct
+    hops: int | None = None
     capabilities: int = 0
     proven_capabilities: int | None = None  # confirmed inside a Noise session
 
@@ -123,7 +136,11 @@ class Mesh:
         self.peers: dict[bytes, Peer] = {}
         self.blocked: set[str] = set()  # fingerprints
         self.stats: Counter = Counter()
-        self.store = GossipStore()
+        self.received: Counter[int] = Counter()  # by packet type, as are those sent
+        self.sent: Counter[int] = Counter()
+        self.started = now_ms()  # nothing sent before this is ever requested or shown
+        self.seen_log = SeenLog()
+        self.repair = FragmentRepair()
         self.sessions = Sessions(noise_key)
         self._signing = signing_key
         self._seen: OrderedDict[tuple, _Seen] = OrderedDict()
@@ -208,7 +225,6 @@ class Mesh:
     def _broadcast(self, kind: int, payload: bytes, version: int = 1) -> Packet:
         pkt = self._sign(Packet(kind, self.id, payload, now_ms(), version=version))
         self._mark_seen(pkt.dedup_id)
-        self.store.add(pkt, pkt.timestamp)
         self.transmit(pkt)
         return pkt
 
@@ -325,11 +341,13 @@ class Mesh:
         frame = pkt.encode()
         limit = min(l.limit() for l in targets)
         if len(frame) <= limit:
+            self.sent[pkt.type] += len(targets)
             for l in targets:
                 l.send(frame, bulk=pkt.type == p.FRAGMENT)
             return True
         if pkt.type == p.FRAGMENT:  # never nest; send where it fits
             fits = [l for l in targets if len(frame) <= l.limit()]
+            self.sent[pkt.type] += len(fits)
             for l in fits:
                 l.send(frame, bulk=True)
             return bool(fits)
@@ -337,8 +355,9 @@ class Mesh:
         for part in p.fragment(pkt, chunk):
             self._mark_seen(part.dedup_id)
             if pkt.sender == self.id and not pkt.rsr:
-                self.store.add(part, now_ms())
+                self.repair.add(part, time.time())
             raw = part.encode()
+            self.sent[p.FRAGMENT] += len(targets)
             for l in targets:
                 l.send(raw, bulk=True)
         return True
@@ -352,7 +371,10 @@ class Mesh:
         return seen
 
     def on_bytes(self, link: Link, data: bytes) -> None:
+        link.bytes_in += len(data)
+        link.last_in = time.time()
         for pkt in link.assembler.feed(bytes(data), time.time()):
+            link.packets_in += 1
             try:
                 self._ingress(link, pkt)
             except Exception:
@@ -360,6 +382,7 @@ class Mesh:
 
     def _ingress(self, link: Link, pkt: Packet) -> None:
         self.stats["received"] += 1
+        self.received[pkt.type] += 1
         self._mark_history(link, pkt)
         if pkt.sender == self.id:
             return
@@ -371,11 +394,14 @@ class Mesh:
                 return
         if not self._timely(pkt, kind, link.peer):
             return
+        if pkt.ttl == 0 and self._is_old(pkt, kind):
+            return
         key = pkt.dedup_id
         seen = self._seen.get(key)
         # Fragments are re-requested by sync, so allow them again sooner.
         window = 3 if pkt.type == p.FRAGMENT and pkt.rsr else 300
         if seen and time.time() - seen.at < window:
+            self.stats["duplicates"] += 1
             new_peer = link.peer not in seen.peers
             seen.links.add(link.id)
             if link.peer:
@@ -401,6 +427,18 @@ class Mesh:
                 and time.time() - self._sync_asked.get(link.peer, 0) < 30):
             pkt.rsr = True
 
+    def _is_old(self, pkt: Packet, kind: int | None) -> bool:
+        """Replayed content from before we started (or were wiped), or that we already had.
+
+        Live packets always arrive with ttl 1 or more, so a sender whose clock runs slow
+        is not affected. Announcements pass: they carry the keys to check newer messages.
+        """
+        if kind not in p.GOSSIP_TYPES or kind == p.ANNOUNCE:
+            return False
+        old = pkt.timestamp < self.started or (pkt.type != p.FRAGMENT and pkt in self.seen_log)
+        self.stats["old_refused"] += old
+        return old
+
     def _timely(self, pkt: Packet, kind: int | None, source: bytes | None) -> bool:
         ahead = pkt.timestamp - now_ms()
         if pkt.rsr:
@@ -421,7 +459,7 @@ class Mesh:
             p.FRAGMENT: self._on_fragment, p.REQUEST_SYNC: self._on_request_sync,
             p.FILE: self._on_file, p.PING: self._on_ping, p.GROUP: self._on_opaque,
             p.BOARD: self._on_signed, p.PREKEYS: self._on_signed, p.VOICE: self._on_signed,
-            p.PONG: self._on_opaque, p.COURIER: self._on_opaque, p.CARRIER: self._on_opaque,
+            p.PONG: self._on_pong, p.COURIER: self._on_opaque, p.CARRIER: self._on_opaque,
         }.get(pkt.type)
         if handler is None:
             return  # unknown types are dropped, not flooded, as upstream does
@@ -429,6 +467,7 @@ class Mesh:
         if accepted is None:
             # Could not be authenticated yet; allow a later copy to try again.
             self._seen.pop(pkt.dedup_id, None)
+            self.stats["unverified"] += 1
             return
         if link.peer in self.peers and pkt.sender != link.peer:
             self.peers[link.peer].last_seen = max(self.peers[link.peer].last_seen, time.time())
@@ -490,7 +529,7 @@ class Mesh:
             old = self.peers.get(link.peer)
             if old and time.time() - old.last_seen < REACHABLE_S:
                 return  # a relayed copy claiming to be direct must not steal the link
-        link.peer = peer
+        link.peer, link.joined = peer, time.time()
         self.emit("bound", dict(link=link))
         self._publish_peers()
         self._call_later(1.0, self._request_sync, link)
@@ -522,9 +561,13 @@ class Mesh:
             known.nickname = clean_name(a.nickname)
             known.capabilities = a.capabilities or 0
             known.last_seen = heard
+            known.neighbors = a.neighbors
+            if pkt.ttl:
+                known.hops = p.MAX_TTL - pkt.ttl + 1
+                known.via = link.peer if link.peer != pkt.sender else None
         if pkt.ttl == p.MAX_TTL:
             self._bind(link, pkt.sender)
-        self.store.add(pkt, now_ms())
+        self.seen_log.add(pkt)
         if not was_visible and self.is_visible(pkt.sender):
             self._call_later(random.uniform(0.2, 0.5), self.announce)
             self._flush_dms(pkt.sender)
@@ -538,7 +581,7 @@ class Mesh:
             return None
         info.last_seen = 0
         self.sessions.drop(pkt.sender)
-        self.store.forget_announce(pkt.sender)
+        self.seen_log.forget_announce(pkt.sender)
         for l in self.links.values():
             if l.peer == pkt.sender:
                 l.peer = None
@@ -555,7 +598,7 @@ class Mesh:
             text = pkt.payload.decode()
         except UnicodeDecodeError:
             return False
-        self.store.add(pkt, now_ms())
+        self.seen_log.add(pkt)
         if not self.is_blocked(pkt.sender):
             self.emit("message", dict(id=stable_id(pkt, text), peer=pkt.sender.hex(),
                                       nick=info.nickname, text=text, ts=pkt.timestamp,
@@ -568,7 +611,7 @@ class Mesh:
         if not info:
             return None if pkt.is_broadcast or pkt.recipient == self.id else True
         if pkt.is_broadcast:
-            self.store.add(pkt, now_ms())
+            self.seen_log.add(pkt)
         elif pkt.recipient != self.id:
             return True
         self._deliver_file(pkt, pkt.payload, private=not pkt.is_broadcast, encrypted=False)
@@ -584,18 +627,11 @@ class Mesh:
 
     def _on_signed(self, link: Link, pkt: Packet) -> bool | None:
         """Board posts, prekey bundles and live voice: carried for phones, not shown."""
-        if not pkt.is_broadcast or not self._signer(pkt):
-            return None
-        self.store.add(pkt, now_ms())
-        return True
+        return True if pkt.is_broadcast and self._signer(pkt) else None
 
     def _on_opaque(self, link: Link, pkt: Packet) -> bool:
         """Traffic we cannot read but phones expect every node to carry."""
-        if pkt.type == p.GROUP:
-            if not pkt.is_broadcast or len(pkt.payload) <= 16:
-                return False
-            self.store.add(pkt, now_ms())
-        return True
+        return pkt.type != p.GROUP or (pkt.is_broadcast and len(pkt.payload) > 16)
 
     def _on_ping(self, link: Link, pkt: Packet) -> bool:
         if pkt.recipient != self.id:
@@ -607,6 +643,17 @@ class Mesh:
             self._originate(p.PONG, pkt.payload[:8] + bytes([p.MAX_TTL]), pkt.sender)
         return False
 
+    def send_ping(self, peer: bytes, nonce: bytes) -> None:
+        self._originate(p.PING, nonce + bytes([p.MAX_TTL]), peer)
+
+    def _on_pong(self, link: Link, pkt: Packet) -> bool:
+        if pkt.recipient != self.id:
+            return True
+        if len(pkt.payload) >= 9:
+            self.emit("pong", dict(nonce=pkt.payload[:8], peer=pkt.sender,
+                                   hops=max(1, pkt.payload[8] - pkt.ttl + 1)))
+        return False
+
     def _on_fragment(self, link: Link, pkt: Packet) -> bool:
         kind = p.fragment_original_type(pkt.payload)
         if kind is None or kind == p.FRAGMENT or (kind == p.REQUEST_SYNC and (pkt.ttl or pkt.rsr)):
@@ -614,7 +661,8 @@ class Mesh:
         if not pkt.is_broadcast and pkt.recipient != self.id:
             return kind != p.REQUEST_SYNC
         if pkt.is_broadcast and kind != p.REQUEST_SYNC:
-            self.store.add(pkt, now_ms())
+            self.seen_log.add(pkt)
+            self.repair.add(pkt, time.time())
         done = self._fragments.add(pkt, time.time())
         if not done:
             return True
@@ -627,6 +675,8 @@ class Mesh:
         if inner.rsr and not info["rsr"]:
             return True
         inner.rsr, inner.ttl = info["rsr"], 0  # the fragments are what gets relayed
+        if inner.rsr and self._is_old(inner, inner.type):
+            return True
         # A slow transfer may finish after the inner packet's timestamp expired.
         slack = min(300, time.time() - info["started"])
         if not inner.rsr and abs(now_ms() - inner.timestamp) > MAX_SKEW_MS + slack * 1000:
@@ -729,15 +779,16 @@ class Mesh:
 
     # --- history sync ------------------------------------------------------
 
-    def _request_sync(self, link: Link, types=(p.ANNOUNCE, p.MESSAGE, p.GROUP)) -> None:
+    def _request_sync(self, link: Link, types=(p.ANNOUNCE, p.MESSAGE)) -> None:
         if link.closed or not link.peer:
             return
         self._sync_asked[link.peer] = time.time()
-        pkt = Packet(p.REQUEST_SYNC, self.id, self.store.request(types, now_ms()), now_ms(),
+        pkt = Packet(p.REQUEST_SYNC, self.id, self.seen_log.request(types, now_ms(), self.started), now_ms(),
                      recipient=link.peer, ttl=0)
         self.transmit(self._sign(pkt), only=link)
 
     def _on_request_sync(self, link: Link, pkt: Packet) -> bool | None:
+        """Phones answer this with hours of old messages. We only repair transfers in progress."""
         if pkt.ttl or not self._signer(pkt):
             return None
         served = self._sync_served.setdefault(pkt.sender, [])
@@ -745,16 +796,16 @@ class Mesh:
         if len(served) >= 8 or not (request := decode_request(pkt.payload)):
             return False
         served.append(time.time())
-        for item in self.store.missing(request, pkt.sender, now_ms()):
+        for item in self.repair.missing(request, pkt.sender, link.joined, time.time()):
             if self.transmit(replace(item, ttl=0, rsr=True), only=link):
-                self.stats["synced"] += 1
+                self.stats["repaired"] += 1
         return False
 
     # --- timers ------------------------------------------------------------
 
     async def _maintain(self) -> None:
-        due = {(p.ANNOUNCE, p.MESSAGE, p.GROUP): [15, 0.0], (p.FRAGMENT,): [30, 0.0],
-               (p.FILE,): [60, 0.0], (p.BOARD, p.PREKEYS): [60, 0.0]}
+        due = {(p.ANNOUNCE, p.MESSAGE): [15, 0.0], (p.FRAGMENT,): [30, 0.0],
+               (p.FILE,): [60, 0.0]}
         while True:
             await asyncio.sleep(1)
             try:
@@ -770,6 +821,7 @@ class Mesh:
                                 asked.add(link.peer)
                                 self._request_sync(link, types)
                 self._fragments.expire(now)
+                self.repair.expire(now)
                 for peer in self.sessions.expire():
                     self._deferred.pop(peer, None)
                     if self.is_visible(peer) and peer in self._wanted:

@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from bitchat_desktop import protocol as p
 from bitchat_desktop.mesh import Link, Mesh, now_ms
+from bitchat_desktop.sync import decode_request, encode_request
 
 
 class Node(Mesh):
@@ -132,45 +133,98 @@ def test_large_payloads_fragment_across_hops(limit):
     run(go())
 
 
-def test_latecomer_receives_history_from_a_node_that_relayed_it():
+def request_from(node, types):
+    """What a phone with nothing sends: an empty filter and no cutoff."""
+    link = next(iter(node.links.values()))
+    link.send(node._sign(p.Packet(p.REQUEST_SYNC, node.id, encode_request(1, b"", types), now_ms(),
+                                  recipient=link.peer, ttl=0)).encode())
+
+
+EVERYTHING = [p.ANNOUNCE, p.MESSAGE, p.FRAGMENT, p.FILE, p.GROUP, p.BOARD, p.PREKEYS]
+
+
+def test_old_messages_are_never_replayed_to_newcomers():
     async def go():
         a, b = await line("a", "b")
-        a.send_public("before you joined")
-        await until(lambda: b.got("message"))
-        for l in list(b.links.values()):
-            b.remove_link(l)
-        c = Node("c")
-        connect(b, c)
-        await until(lambda: c.got("message"))
-        m = c.got("message")[0]
-        assert (m["text"], m["nick"], m["hops"]) == ("before you joined", "a", None)
+        a.send_public("from a")
+        b.send_public("from b")
+        a.send_public_file(p.FileTransfer("img_1.jpg", "image/jpeg", os.urandom(3000)))
+        await until(lambda: b.got("message") and b.got("file") and a.got("message"))
+        wiped = Node("wiped phone")  # a wipe gives a phone a new identity and an empty history
+        connect(b, wiped)
+        await until(lambda: wiped.is_visible(b.id) and b.is_direct(wiped.id))
+        await asyncio.sleep(1.2)
+        wiped.wire.clear()
+        request_from(wiped, EVERYTHING)
+        await asyncio.sleep(1)
+        kinds = {pkt.type for w in wiped.wire if (pkt := p.decode(w))}
+        assert not kinds & {p.MESSAGE, p.FRAGMENT, p.FILE}
+        assert not wiped.got("message") and not wiped.got("file")
+        b.send_public("live")
+        await until(lambda: [m["text"] for m in wiped.got("message")] == ["live"])
     run(go())
 
 
-def test_unflagged_history_from_android_counts_only_when_requested():
+def test_gaps_in_a_transfer_are_repaired_only_for_those_present():
     async def go():
         a, b, c = await line("a", "b", "c")
-        link = next(l for l in b.links.values() if l.peer == c.id)
+        a.send_public_file(p.FileTransfer("img_1.jpg", "image/jpeg", os.urandom(3000)))
+        await until(lambda: c.got("file"))
 
-        def replay(text):
-            old = a._sign(p.Packet(p.MESSAGE, a.id, text, now_ms() - 600_000, ttl=0))
-            link.send(old.encode())
-        c._sync_asked.clear()
-        replay(b"unasked")
+        def pieces(node):
+            return sum(pkt.type == p.FRAGMENT for w in node.wire if (pkt := p.decode(w)))
+        c.wire.clear()
+        request_from(c, [p.FRAGMENT])
+        await until(lambda: pieces(c) >= 7)
+        b.repair.expire(time.time() + 61)
+        c.wire.clear()
+        request_from(c, [p.FRAGMENT])
+        await asyncio.sleep(0.5)
+        assert not pieces(c)
+    run(go())
+
+
+def test_old_messages_from_phones_are_refused():
+    async def go():
+        phone, me = await line("phone", "me")
+        link = next(iter(phone.links.values()))
+        gone = Node("gone")
+
+        def replay(sender, kind, body, age_ms, flagged):
+            pkt = sender._sign(p.Packet(kind, sender.id, body, now_ms() - age_ms, ttl=0))
+            pkt.rsr = flagged  # iOS flags replayed history, Android does not
+            link.send(pkt.encode())
+
+        me._sync_asked[phone.id] = time.time()
+        for flagged in (True, False):
+            for age in (600_000, 30_000):
+                replay(phone, p.MESSAGE, b"old %d" % age, age, flagged)
+        await asyncio.sleep(0.3)
+        assert not me.got("message") and me.stats["old_refused"] == 4
+
+        # Missed since we started, from someone we never met: still filled in, once.
+        me.started -= 3_600_000
+        me._sync_asked.clear()
+        replay(phone, p.MESSAGE, b"unasked", 600_000, False)
         await asyncio.sleep(0.2)
-        assert not c.got("message")
-        c._sync_asked[b.id] = time.time()
-        replay(b"asked")
-        await until(lambda: c.got("message"))
-        assert [m["text"] for m in c.got("message")] == ["asked"]
+        assert not me.got("message")
+        me._sync_asked[phone.id] = time.time()
+        replay(gone, p.ANNOUNCE, p.Announcement("gone", gone.noise_public,
+                                                gone.signing_public).encode(), 1_800_000, False)
+        replay(gone, p.MESSAGE, b"bye", 1_800_000, False)
+        await until(lambda: me.got("message"))
+        assert [(m["text"], m["nick"]) for m in me.got("message")] == [("bye", "gone")]
+        assert not me.is_visible(gone.id)
+    run(go())
 
-        gone = Node("gone")  # left an hour ago; only a and b ever met them
-        for kind, body in ((p.ANNOUNCE, p.Announcement("gone", gone.noise_public,
-                                                       gone.signing_public).encode()),
-                           (p.MESSAGE, b"bye")):
-            link.send(gone._sign(p.Packet(kind, gone.id, body, now_ms() - 3_600_000, ttl=0)).encode())
-        await until(lambda: len(c.got("message")) == 2)
-        assert c.got("message")[1]["nick"] == "gone" and not c.is_visible(gone.id)
+
+def test_requests_ask_for_nothing_older_than_our_start():
+    async def go():
+        a, b = await line("a", "b")
+        await until(lambda: any(p.decode(w).type == p.REQUEST_SYNC for w in b.wire if p.decode(w)))
+        asked = [decode_request(p.decode(w).payload) for w in b.wire
+                 if p.decode(w) and p.decode(w).type == p.REQUEST_SYNC]
+        assert all(r["since"] >= a.started for r in asked)
     run(go())
 
 

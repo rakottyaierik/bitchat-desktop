@@ -6,7 +6,7 @@ const el = (tag, props = {}, ...kids) => {
   return node;
 };
 
-let ws, state = null, current = "mesh", away = 0;
+let ws, state = null, current = "mesh", away = 0;  // away: messages that came while the page was not in focus
 const chats = new Map();   // chat id -> messages, plus local notes
 const names = new Map();   // peer id -> last known name
 const chat = id => chats.get(id) ?? chats.set(id, []).get(id);
@@ -27,11 +27,10 @@ function connect() {
 function forget() {
   state = null;
   current = "mesh";
-  away = 0;
-  document.title = "bitchat";
+  calm();
   chats.clear();
   names.clear();
-  for (const id of ["text", "nick", "join"]) $(id).value = "";
+  for (const id of ["text", "nick"]) $(id).value = "";
   render();
   drawLog(true);
 }
@@ -84,10 +83,105 @@ function note(text) {
 
 const mentionsMe = m => !m.mine && state && m.text?.toLowerCase().includes("@" + state.nick.toLowerCase());
 
+/* ---- alerts ---- */
+
+const kindOf = id => id.split(":")[0];
+
 function alertUser(m) {
-  if (m.mine || document.hasFocus()) return;
-  if (m.chat.startsWith("dm:") || mentionsMe(m)) document.title = `(${++away}) bitchat`;
+  const looking = document.hasFocus();
+  if (m.mine || (looking && m.chat === current)) return;
+  const wanted = state?.alerts[kindOf(m.chat)];
+  if (!looking && (wanted || kindOf(m.chat) === "dm" || mentionsMe(m))) away++;
+  if (wanted) {
+    ding();
+    flash();
+    if (!looking) {
+      const text = kindOf(m.chat) === "dm" ? "New private message" : "New message";
+      blinkTitle(text);
+      notify(text, m.chat);
+    }
+  } else if (!blinking) showTitle();
 }
+
+const showTitle = () => { document.title = away ? `(${away}) bitchat` : "bitchat"; };
+let blinking = 0;
+function blinkTitle(text) {
+  clearInterval(blinking);
+  let on = true;
+  document.title = text;
+  blinking = setInterval(() => { on = !on; on ? document.title = text : showTitle(); }, 1000);
+}
+function calm() {
+  clearInterval(blinking);
+  blinking = away = 0;
+  showTitle();
+  notes.forEach(n => n.close());
+  notes.clear();
+}
+
+/* The system may keep notifications on disk, so they never say who wrote or what. */
+const notes = new Map();
+const canNotify = () => "Notification" in window && Notification.permission === "granted";
+function notify(text, id) {
+  if (!canNotify()) return;
+  const n = new Notification("bitchat", { body: text, tag: kindOf(id), renotify: true, silent: soundReady() });
+  n.onclick = () => { window.focus(); open(id); n.close(); };
+  notes.set(kindOf(id), n);
+}
+let declined = false;
+$("ask-yes").onclick = async () => { await Notification.requestPermission(); render(); };
+$("ask-no").onclick = () => { declined = true; render(); };
+
+/* Holding a lock keeps browsers from putting this tab to sleep in the background. */
+navigator.locks?.request("bitchat-awake", { mode: "shared" }, () => new Promise(() => {}));
+
+function flash() {
+  const f = $("flash");
+  f.classList.remove("on");
+  void f.offsetWidth;  // restart the animation
+  f.classList.add("on");
+}
+$("flash").onanimationend = () => $("flash").classList.remove("on");
+
+/* On Windows the program plays the sound. Elsewhere the page does, and browsers
+   keep a page silent until it has been clicked or typed in once. */
+const soundReady = () => !!state?.sound || audio.state === "running";
+const audio = new AudioContext();
+let wasSilent = false, lastDing = 0;
+audio.onstatechange = () => render();
+for (const type of ["pointerdown", "keydown", "click"])
+  addEventListener(type, () => {
+    if (type !== "click") wasSilent = !soundReady();
+    if (audio.state !== "running") audio.resume();
+  }, true);
+
+function ding() {
+  if (!soundReady() || Date.now() - lastDing < 1500) return;
+  lastDing = Date.now();
+  if (state?.sound) return void send({ op: "ding" });
+  for (const [pitch, delay] of [[880, 0], [1318.5, 0.12]]) {
+    const at = audio.currentTime + delay, tone = audio.createOscillator(), volume = audio.createGain();
+    tone.frequency.value = pitch;
+    volume.gain.setValueAtTime(0, at);
+    volume.gain.linearRampToValueAtTime(0.25, at + 0.01);
+    volume.gain.exponentialRampToValueAtTime(0.001, at + 0.7);
+    tone.connect(volume).connect(audio.destination);
+    tone.start(at);
+    tone.stop(at + 0.75);
+  }
+}
+
+$("alerts").onclick = async () => {
+  const kind = kindOf(current), on = state.alerts[kind];
+  if (on && wasSilent) {  // this click was the one that allowed sound
+    await audio.resume();
+    return ding();
+  }
+  if (!send({ op: "alerts", kind, on: !on }) || on) return;
+  await audio.resume();
+  ding();
+  flash();
+};
 
 function markRead() {
   if (!document.hasFocus()) return;
@@ -121,14 +215,12 @@ function row(id, name, info) {
   return el("li", {}, b);
 }
 
-const geoInfo = () => state?.geo.find(g => "geo:" + g.geohash === current);
 const peerInfo = () => state?.peers.find(p => "dm:" + p.id === current);
 const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
 function render() {
-  const peers = state?.peers ?? [], geo = state?.geo ?? [];
-  $("channels").replaceChildren(row("mesh", "#mesh", "nearby"),
-    ...geo.map(g => row("geo:" + g.geohash, "#" + g.geohash, "internet")));
+  const peers = state?.peers ?? [];
+  $("channels").replaceChildren(row("mesh", "#mesh", "nearby"));
   const listed = new Set(peers.map(p => "dm:" + p.id));
   const gone = [...chats.keys()].filter(c => c.startsWith("dm:") && !listed.has(c) && (chat(c).length || c === current));
   $("people-title").textContent = peers.length ? `People nearby (${peers.length})` : "People nearby";
@@ -138,18 +230,26 @@ function render() {
   if (!peers.length && !gone.length)
     $("people").append(el("li", { className: "empty", textContent: "No one in range yet" }));
 
-  const g = geoInfo(), p = peerInfo(), [kind, id] = [current.split(":")[0], current.slice(3)];
+  const p = peerInfo(), [kind, id] = [current.split(":")[0], current.slice(3)];
   const who = p?.nick ?? names.get(id) ?? id.slice(0, 8);
-  $("title").textContent = kind === "mesh" ? "#mesh" : kind === "geo" ? "#" + current.slice(4) : who;
+  $("title").textContent = kind === "mesh" ? "#mesh" : who;
   $("subtitle").textContent =
     !state ? "Connecting to bitchat on this computer" :
     kind === "mesh" ? "Everyone in Bluetooth range, and whoever they can relay to" :
-    kind === "geo" ? (g ? `Public internet channel, ${g.connected} of ${g.relays} relays connected, ${plural(g.people.length, "person", "people")} recently` : "Not joined") :
     p ? (p.secure ? "End-to-end encrypted" : "Encryption starts with your first message") + (p.direct ? ", connected directly" : ", reached through other people") :
     "Out of range. Messages wait here until they return, while bitchat keeps running.";
-  $("act").hidden = !(g || p);
-  $("act").textContent = g ? "Leave channel" : p?.blocked ? "Unblock" : "Block";
-  $("attach").hidden = kind === "geo";
+  $("act").hidden = !p;
+  $("act").textContent = p?.blocked ? "Unblock" : "Block";
+  const alerts = state?.alerts[kind], silent = alerts && !soundReady();
+  $("alerts").hidden = !state;
+  $("alerts").setAttribute("aria-pressed", !!alerts);
+  $("alerts").lastElementChild.textContent = silent ? "Click to allow sound" : alerts ? "Alerts on" : "Alerts off";
+  $("alerts").title = "Sound and flash for " + (kind === "dm" ? "all private messages" : "messages in #mesh");
+  const anyAlerts = state && Object.values(state.alerts).some(Boolean);
+  const ask = anyAlerts && !declined && "Notification" in window && Notification.permission === "default";
+  $("ask").hidden = !ask && !(anyAlerts && !soundReady());
+  $("ask").firstElementChild.textContent = ask ? "Get a notification when this window is minimized or behind another one?" : "Click anywhere to allow the alert sound.";
+  $("ask-yes").hidden = $("ask-no").hidden = !ask;
   $("text").placeholder = kind === "dm" ? `Private message to ${who}` : "Message everyone in " + $("title").textContent;
 
   const r = state?.radio, links = state?.links ?? [];
@@ -157,7 +257,6 @@ function render() {
   if (state && !r) trouble = "Running without Bluetooth, so the mesh is off.";
   else if (r && r.central !== "scanning" && r.central !== "starting") trouble = "Mesh is off. " + r.central;
   else if (state && Math.abs(state.skew) > 120) trouble = `A nearby phone's clock differs from this computer's by ${Math.round(Math.abs(state.skew) / 60)} minutes. Messages are rejected beyond 2 minutes, so check the time on both.`;
-  if (kind === "geo" && !trouble) trouble = "This channel uses public internet relays, not Bluetooth. Relays can see this computer's IP address: unlike the phone apps, this version does not use Tor.";
   $("banner").hidden = !trouble;
   $("banner").textContent = trouble;
   $("radio").textContent = !r ? "Bluetooth off" :
@@ -216,8 +315,7 @@ function drawLog(jump) {
     const [head, text] = !state
       ? ["bitchat is not running", "Messages and your identity were erased. Start it again to join with a new identity."]
       : current === "mesh"
-      ? ["Nothing heard yet", "Messages from people nearby appear here, including recent ones they still remember. Type /help for commands."]
-      : current.startsWith("geo:") ? ["Quiet here so far", "Relays do not keep location messages, so you see only what is said while you are here."]
+      ? ["Nothing heard yet", "You see messages sent while you are here, not earlier ones. Type /help for commands."]
       : ["No messages yet", "Only the two of you can read what is written here."];
     out.push(el("div", { className: "blank" }, el("strong", { textContent: head }), text));
   }
@@ -231,8 +329,6 @@ function drawLog(jump) {
 const HELP = `/nick name          change your name
 /msg name text      private message
 /who                who is here
-/join geohash       open a location channel
-/leave              leave this location channel
 /hug name, /slap name
 /block name, /unblock name
 /clear              clear this chat on this computer`;
@@ -252,7 +348,7 @@ function command(text) {
     case "help": return note(HELP);
     case "nick": return arg ? send({ op: "nick", nick: [arg, ...rest].join(" ") }) : note("Say which name, for example /nick sam");
     case "w": case "who": {
-      const people = current.startsWith("geo:") ? geoInfo()?.people ?? [] : state?.peers ?? [];
+      const people = state?.peers ?? [];
       return note(people.length ? "Here: " + people.map(p => p.nick).join(", ") : "No one else is here.");
     }
     case "m": case "msg": {
@@ -261,8 +357,6 @@ function command(text) {
       open("dm:" + p.id);
       return rest.length ? send({ op: "send", chat: "dm:" + p.id, text: rest.join(" ") }) : undefined;
     }
-    case "j": case "join": return arg ? join(arg) : note("Say which geohash, for example /join dpz8");
-    case "leave": return geoInfo() ? leave() : note("You are not in a location channel.");
     case "clear": chats.set(current, []); drawLog(); return send({ op: "clear", chat: current });
     case "hug": return target ? publish(`* 🫂 ${me} hugs ${target} *`) : note("Say who to hug.");
     case "slap": return target ? publish(`* 🐟 ${me} slaps ${target} around a bit with a large trout *`) : note("Say who to slap.");
@@ -273,15 +367,6 @@ function command(text) {
     }
     default: note(`There is no /${cmd} command. Type /help for the list.`);
   }
-}
-
-function join(value) {
-  const g = value.trim().toLowerCase().replace(/^#/, "");
-  if (g && send({ op: "join", geohash: g }) && /^[0-9b-hjkmnp-z]{1,12}$/.test(g)) open("geo:" + g);
-}
-function leave() {
-  send({ op: "part", geohash: current.slice(4) });
-  open("mesh");
 }
 
 const grow = () => { const t = $("text"); t.style.height = "auto"; t.style.height = t.scrollHeight + 2 + "px"; };
@@ -305,9 +390,7 @@ $("composer").onsubmit = e => {
 };
 $("nick-form").onsubmit = e => { e.preventDefault(); $("nick").blur(); };
 $("nick").onchange = () => { if ($("nick").value.trim()) send({ op: "nick", nick: $("nick").value }); };
-$("join-form").onsubmit = e => { e.preventDefault(); join($("join").value); $("join").value = ""; };
 $("act").onclick = () => {
-  if (geoInfo()) return leave();
   const p = peerInfo();
   if (p) send({ op: "block", peer: p.id, on: !p.blocked });
 };
@@ -347,7 +430,7 @@ $("picker").onchange = async () => {
   } catch (e) { note("Picture not sent: " + e.message); }
 };
 
-window.onfocus = () => { away = 0; document.title = "bitchat"; markRead(); render(); };
+window.onfocus = () => { calm(); markRead(); render(); };
 render();
 drawLog(true);
 connect();

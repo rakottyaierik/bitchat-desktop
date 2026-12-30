@@ -161,6 +161,11 @@ class Radio:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
+    def signals(self) -> list[tuple[str, int, float, bytes | None]]:
+        """(address, dBm, seconds ago, peer ID if advertised) for every node heard lately."""
+        now = time.monotonic()
+        return [(a, rssi, now - at, who) for a, (_, rssi, at, who) in self.central.nearby.items()]
+
     def describe(self) -> dict:
         return dict(central=self.central.status, nearby=len(self.central.nearby),
                     peripheral=self.peripheral.status if self.peripheral

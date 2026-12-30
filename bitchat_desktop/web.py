@@ -11,10 +11,10 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__
+from . import __version__, sound
+from .diagnostics import Monitor
 from .identity import Identity
 from .mesh import Mesh, clean_name
-from .nostr import Channel, valid_geohash
 from .protocol import FileTransfer
 
 log = logging.getLogger("bitchat.web")
@@ -22,6 +22,7 @@ STATIC = Path(__file__).with_name("static")
 INLINE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp",
                 "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac", "audio/mpeg", "audio/wav"}
 HISTORY = 1000
+ALERTS = {"dm": True, "mesh": False}  # sound and flash, per kind of chat
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
        "media-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; "
        "frame-ancestors 'none'")
@@ -31,9 +32,10 @@ class App:
     def __init__(self, port: int, use_radio: bool = True) -> None:
         self.port, self.use_radio = port, use_radio
         self.sockets: set[web.WebSocketResponse] = set()
+        self.watchers: set[web.WebSocketResponse] = set()  # open diagnostics pages
         self.history: dict[str, deque] = {}
         self.media: OrderedDict[str, FileTransfer] = OrderedDict()
-        self.geo: dict[str, Channel] = {}
+        self.alerts = dict(ALERTS)
         self.radio = None
         self._push_due = False
         self._create_node()
@@ -52,17 +54,36 @@ class App:
             from .radio import Radio
             self.radio = Radio(self.mesh)
             self.radio.start()
+        self.monitor = Monitor(self.mesh, self.radio)
+        self._sampling = asyncio.create_task(self._sample())
+
+    async def _sample(self) -> None:
+        for ws in list(self.watchers):
+            await self._send(ws, self._diagnostics_history())
+        while True:
+            now = time.time()
+            try:
+                self.monitor.tick(now, bool(self.watchers))
+                if self.watchers:
+                    raw = json.dumps(dict(type="report", report=self.monitor.report(now),
+                                          sample=self.monitor.samples[-1],
+                                          events=list(self.monitor.events)[-50:]))
+                    await asyncio.gather(*(self._send(ws, raw) for ws in list(self.watchers)))
+            except Exception:
+                log.exception("diagnostics failed")
+            await asyncio.sleep(1)
+
+    def _diagnostics_history(self) -> str:
+        return json.dumps(dict(type="history", samples=list(self.monitor.samples)))
 
     async def stop(self, _app=None) -> None:
-        for channel in list(self.geo.values()):
-            await channel.stop()
-        self.geo.clear()
+        self._sampling.cancel()
         await self.mesh.stop()
         if self.radio:
             await self.radio.stop()
 
     async def close_sockets(self, _app=None) -> None:
-        for ws in list(self.sockets):
+        for ws in [*self.sockets, *self.watchers]:
             await ws.close()
 
     # --- state -------------------------------------------------------------
@@ -80,9 +101,7 @@ class App:
             links=[dict(role=l.role, peer=l.peer.hex() if l.peer else None)
                    for l in m.links.values()],
             radio=self.radio.describe() if self.radio else None, skew=self.skew,
-            stats=dict(m.stats),
-            geo=[dict(geohash=g, connected=c.connected, relays=len(c.relays), people=c.present())
-                 for g, c in self.geo.items()])
+            stats=dict(m.stats), alerts=self.alerts, sound=sound.AVAILABLE)
 
     def push_state(self) -> None:
         """Coalesce bursts of changes into one update."""
@@ -105,6 +124,7 @@ class App:
             await asyncio.wait_for(ws.send_str(raw), 10)
         except (ConnectionError, asyncio.TimeoutError, RuntimeError):
             self.sockets.discard(ws)
+            self.watchers.discard(ws)
 
     def add_message(self, chat: str, **m) -> None:
         log_ = self.history.setdefault(chat, deque(maxlen=HISTORY))
@@ -130,13 +150,11 @@ class App:
                              insecure=d["private"] and not d["encrypted"])
         elif kind == "status":
             self.set_status(d["peer"], d["id"], d["status"])
-        elif kind == "geo_message":
-            self.add_message("geo:" + d["geohash"], id=d["id"], peer=d["pubkey"], nick=d["nick"],
-                             text=d["text"], ts=d["ts"], mine=d["mine"])
-            self.push_state()
         elif kind == "bound":
             if self.radio:
                 self.radio.central.drop_if_redundant(d["link"])
+        elif kind == "pong":
+            self.monitor.on_pong(d["nonce"], d["peer"], d["hops"])
         elif kind == "skew":
             self.skew = d["seconds"]
             self.push_state()
@@ -173,6 +191,12 @@ class App:
             for m in self.history.get("dm:" + str(d["peer"]), ()):
                 if m.pop("unread", None):
                     self.mesh.send_read(bytes.fromhex(d["peer"]), m["id"])
+        elif op == "ding":
+            asyncio.get_running_loop().run_in_executor(None, sound.ding)
+        elif op == "alerts":
+            if d["kind"] in self.alerts:
+                self.alerts[d["kind"]] = bool(d["on"])
+                self.push_state()
         elif op == "clear":
             self.history.pop(str(d["chat"]), None)
             self.push(dict(type="cleared", chat=d["chat"]))
@@ -180,19 +204,6 @@ class App:
             info = self.mesh.peers.get(bytes.fromhex(d["peer"]))
             if info:
                 (self.mesh.blocked.add if d["on"] else self.mesh.blocked.discard)(info.fingerprint)
-                self.push_state()
-        elif op == "join":
-            geohash = str(d["geohash"]).lower().lstrip("#")
-            if not valid_geohash(geohash):
-                raise ValueError("a geohash uses the characters 0-9 and b-z without a, i, l, o")
-            if geohash not in self.geo:
-                self.geo[geohash] = Channel(geohash, self.identity.geo_seed, self.on_event)
-                self.geo[geohash].start()
-                self.push_state()
-        elif op == "part":
-            channel = self.geo.pop(str(d["geohash"]), None)
-            if channel:
-                await channel.stop()
                 self.push_state()
         elif op == "wipe":
             await self.wipe()
@@ -206,13 +217,14 @@ class App:
         elif kind == "dm":
             sent = self.mesh.send_dm(bytes.fromhex(target), text)
         else:
-            sent = await self.geo[target].send(text.strip(), self.mesh.nickname)
+            raise ValueError("there is no such chat")
         self.add_message(chat, peer=self.mesh.id.hex(), nick=self.mesh.nickname, mine=True, **sent)
 
     async def wipe(self) -> None:
         await self.stop()
         self.history.clear()
         self.media.clear()
+        self.alerts = dict(ALERTS)
         self._create_node()
         await self.start()
         self.push(dict(type="wiped"))
@@ -226,7 +238,7 @@ class App:
         # address and the page making the request are ours.
         allowed = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         origin = request.headers.get("Origin")
-        needs_origin = request.method != "GET" or request.path == "/ws"
+        needs_origin = request.method != "GET" or request.path.startswith("/ws")
         if request.host not in allowed or (
                 origin not in {f"http://{h}" for h in allowed} if origin or needs_origin else False):
             raise web.HTTPForbidden(text="This page is only available on this computer.")
@@ -259,6 +271,21 @@ class App:
                         await ws.send_json(dict(type="error", text=text))
         finally:
             self.sockets.discard(ws)
+        return ws
+
+    async def diagnostics(self, _request) -> web.StreamResponse:
+        return web.FileResponse(STATIC / "diagnostics.html")
+
+    async def diagnostics_socket(self, request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1024)
+        await ws.prepare(request)
+        await ws.send_str(self._diagnostics_history())
+        self.watchers.add(ws)
+        try:
+            async for _ in ws:
+                pass  # this page only listens
+        finally:
+            self.watchers.discard(ws)
         return ws
 
     async def upload(self, request: web.Request) -> web.Response:
@@ -294,6 +321,8 @@ class App:
         app = web.Application(middlewares=[self.guard], client_max_size=2 * 1024 * 1024)
         app.router.add_get("/", self.index)
         app.router.add_get("/ws", self.websocket)
+        app.router.add_get("/diagnostics", self.diagnostics)
+        app.router.add_get("/ws/diagnostics", self.diagnostics_socket)
         app.router.add_post("/upload", self.upload)
         app.router.add_get("/media/{key}", self.get_media)
         app.router.add_static("/static", STATIC)

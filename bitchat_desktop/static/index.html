@@ -5,24 +5,23 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>bitchat</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b5d3b'/%3E%3Cg stroke='%23d9f7e6' stroke-width='2.5' fill='%23d9f7e6'%3E%3Cpath d='M9 10L23 13L14 23Z' fill='none'/%3E%3Ccircle cx='9' cy='10' r='2.5'/%3E%3Ccircle cx='23' cy='13' r='2.5'/%3E%3Ccircle cx='14' cy='23' r='2.5'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/tokens.css">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<div id="flash" aria-hidden="true"></div>
 <nav id="side" aria-label="Chats and people">
   <form id="nick-form">
     <label for="nick">Your name</label>
     <input id="nick" maxlength="50" autocomplete="off" spellcheck="false">
   </form>
-  <h2>Channels</h2>
+  <h2>Everyone</h2>
   <ul id="channels"></ul>
-  <form id="join-form">
-    <input id="join" placeholder="Join a geohash, e.g. dpz8" aria-label="Geohash to join" maxlength="13" autocomplete="off" spellcheck="false">
-    <button>Join</button>
-  </form>
   <h2 id="people-title">People</h2>
   <ul id="people"></ul>
   <footer>
     <div id="radio"></div>
+    <a href="/diagnostics" target="bitchat-diagnostics">Connection diagnostics</a>
     <details>
       <summary>Identity</summary>
       <p>Your fingerprint, new each time bitchat starts. Compare it in person to be sure who you are talking to.</p>
@@ -40,9 +39,18 @@
       <h1 id="title"></h1>
       <p id="subtitle"></p>
     </div>
+    <button id="alerts" type="button" hidden>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 14V9a5 5 0 0 1 10 0v5l1.500 1.500h-13zM8.500 17.500h3"/><path class="off" d="M3 3l14 14"/></svg>
+      <span></span>
+    </button>
     <button id="act" type="button" hidden></button>
   </header>
   <div id="banner" role="status" hidden></div>
+  <div id="ask" hidden>
+    <span></span>
+    <button id="ask-yes" type="button">Allow notifications</button>
+    <button id="ask-no" type="button">Not now</button>
+  </div>
   <div id="log" role="log" aria-live="polite" tabindex="0"></div>
   <form id="composer">
     <button id="attach" type="button" aria-label="Send a picture">

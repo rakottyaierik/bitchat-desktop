@@ -31,4 +31,4 @@ where = ["."]
 include = ["bitchat_desktop*"]
 
 [tool.setuptools.package-data]
-bitchat_desktop = ["static/*", "relays.csv"]
+bitchat_desktop = ["static/*"]

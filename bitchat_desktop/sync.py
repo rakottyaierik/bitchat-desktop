@@ -1,9 +1,9 @@
-"""Gossip history sync: Golomb-coded set filters and the replay store."""
+"""Gossip history sync: Golomb-coded set filters, and what we remember between rounds."""
 from __future__ import annotations
 
 import hashlib
 import struct
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from . import protocol as p
 from .protocol import Packet
@@ -103,73 +103,70 @@ def decode_request(payload: bytes) -> dict | None:
     return dict(have=decode_gcs(bits, m, data), m=m, types=types, since=since, fragment_ids=ids)
 
 
-class GossipStore:
-    """Recent broadcast packets, replayed to peers who missed them."""
-    # type -> (max packets, max payload bytes, max age in seconds)
-    LIMITS = {
-        p.ANNOUNCE: (1000, 1 << 20, 900), p.MESSAGE: (1000, 8 << 20, 6 * 3600),
-        p.FRAGMENT: (600, 1 << 20, 900), p.FILE: (200, 32 << 20, 900),
-        p.GROUP: (200, 4 << 20, 6 * 3600), p.BOARD: (200, 1 << 20, 900),
-        p.PREKEYS: (200, 1 << 20, 24 * 3600),
-    }
+class SeenLog:
+    """Which broadcasts we already have, as hashes only, so neighbours skip them.
+
+    Message content is deliberately not kept: this node never replays old messages.
+    """
+    # type -> (max entries, max age in seconds)
+    LIMITS = {p.ANNOUNCE: (1000, 900), p.MESSAGE: (1000, 6 * 3600),
+              p.FRAGMENT: (600, 900), p.FILE: (200, 900)}
 
     def __init__(self) -> None:
-        self._items: dict[int, OrderedDict] = {t: OrderedDict() for t in self.LIMITS}
-        self._bytes = dict.fromkeys(self.LIMITS, 0)
+        self._items: dict[int, OrderedDict[bytes, tuple[int, int]]] = {
+            t: OrderedDict() for t in self.LIMITS}
 
-    def _drop(self, kind: int, key) -> None:
-        self._bytes[kind] -= len(self._items[kind].pop(key)[0].payload)
+    def add(self, packet: Packet) -> None:
+        if packet.type not in self.LIMITS or not packet.is_broadcast:
+            return
+        items = self._items[packet.type]
+        # Only the newest announce per peer matters.
+        key = packet.sender if packet.type == p.ANNOUNCE else packet.sync_id
+        if key in items and items[key][0] >= packet.timestamp:
+            return
+        items[key] = (packet.timestamp, hash64(packet.sync_id))
+        if len(items) > self.LIMITS[packet.type][0]:
+            items.popitem(last=False)
 
-    def add(self, packet: Packet, now_ms: int) -> None:
-        kind = packet.type
-        if kind not in self.LIMITS or not packet.is_broadcast:
-            return
-        if kind == p.FRAGMENT and p.fragment_original_type(packet.payload) not in p.GOSSIP_TYPES:
-            return
-        count, size, age = self.LIMITS[kind]
-        if not now_ms - age * 1000 <= packet.timestamp <= now_ms + 120_000:
-            return
-        # Only the newest announce/prekey bundle per peer matters.
-        key = packet.sender if kind in (p.ANNOUNCE, p.PREKEYS) else packet.sync_id
-        old = self._items[kind].get(key)
-        if old:
-            if old[0].timestamp >= packet.timestamp:
-                return
-            self._drop(kind, key)
-        self._items[kind][key] = (packet, hash64(packet.sync_id))
-        self._bytes[kind] += len(packet.payload)
-        while len(self._items[kind]) > count or self._bytes[kind] > size:
-            self._drop(kind, next(iter(self._items[kind])))
+    def __contains__(self, packet: Packet) -> bool:
+        return packet.sync_id in self._items.get(packet.type, ())
 
     def forget_announce(self, sender: bytes) -> None:
-        if sender in self._items[p.ANNOUNCE]:
-            self._drop(p.ANNOUNCE, sender)
+        self._items[p.ANNOUNCE].pop(sender, None)
 
-    def fresh(self, types, now_ms: int) -> list[tuple[Packet, int]]:
-        out = []
-        for kind in sorted(set(types) & self.LIMITS.keys()):  # announces first: they carry keys
-            cutoff = now_ms - self.LIMITS[kind][2] * 1000
-            for key in [k for k, (pkt, _) in self._items[kind].items() if pkt.timestamp < cutoff]:
-                self._drop(kind, key)
-            out += self._items[kind].values()
-        return out
+    def request(self, types, now_ms: int, oldest: int) -> bytes:
+        """Ask for what we lack, but nothing sent before `oldest`."""
+        entries = []
+        for kind in types:
+            cutoff = now_ms - self.LIMITS[kind][1] * 1000
+            entries += [e for e in self._items[kind].values() if e[0] >= cutoff]
+        entries.sort(reverse=True)
+        m, data, covered = build_filter([h for _, h in entries])
+        since = entries[covered - 1][0] if 0 < covered < len(entries) else 0
+        return encode_request(m, data, types, max(since, oldest))
 
-    def request(self, types, now_ms: int) -> bytes:
-        items = sorted(self.fresh(types, now_ms), key=lambda x: -x[0].timestamp)
-        m, data, covered = build_filter([h for _, h in items])
-        since = items[covered - 1][0].timestamp if 0 < covered < len(items) else None
-        return encode_request(m, data, types, since)
 
-    def missing(self, request: dict, requester: bytes, now_ms: int) -> list[Packet]:
-        out = []
-        for pkt, h in self.fresh(request["types"], now_ms):
-            if pkt.sender == requester or bucket(h, request["m"]) in request["have"]:
-                continue
-            if pkt.type == p.FRAGMENT and request["fragment_ids"]:
-                if pkt.payload[:8] not in request["fragment_ids"]:
-                    continue
-            elif (pkt.type not in (p.ANNOUNCE, p.PREKEYS) and request["since"]
-                  and pkt.timestamp < request["since"]):
-                continue
-            out.append(pkt)
-        return out
+class FragmentRepair:
+    """Pieces of transfers in progress, to fill gaps for peers who were here from the start."""
+    KEEP_S = 60
+
+    def __init__(self) -> None:
+        self._items: deque[tuple[float, Packet]] = deque(maxlen=600)
+
+    def add(self, packet: Packet, now: float) -> None:
+        if packet.is_broadcast and p.fragment_original_type(packet.payload) in p.GOSSIP_TYPES:
+            self._items.append((now, packet))
+
+    def expire(self, now: float) -> None:
+        while self._items and now - self._items[0][0] > self.KEEP_S:
+            self._items.popleft()
+
+    def missing(self, request: dict, requester: bytes, joined: float, now: float) -> list[Packet]:
+        self.expire(now)
+        if p.FRAGMENT not in request["types"]:
+            return []
+        ids, since = request["fragment_ids"], request["since"] or 0
+        return [pkt for at, pkt in self._items
+                if at >= joined and pkt.sender != requester
+                and (pkt.payload[:8] in ids if ids else pkt.timestamp >= since)
+                and bucket(hash64(pkt.sync_id), request["m"]) not in request["have"]]

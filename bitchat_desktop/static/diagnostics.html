@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bitchat diagnostics</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/tokens.css">
+<link rel="stylesheet" href="/static/diagnostics.css">
+</head>
+<body>
+<header>
+  <div id="health" data-level="wait" role="status">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path/></svg>
+    <div>
+      <h1 id="verdict">Connecting</h1>
+      <ul id="notes"></ul>
+    </div>
+  </div>
+  <p id="about"></p>
+</header>
+<main>
+  <dl id="tiles"></dl>
+
+  <section id="map-box">
+    <h2>Mesh map</h2>
+    <div class="scroll"><svg id="map" role="img" aria-label="How each node is reached; the tables below hold the same information"><g id="lines"></g><g id="flow"></g><g id="dots"></g></svg></div>
+    <p class="hint">Drawn from the neighbours each node reports. Solid lines carry your traffic, thin lines are other links between nodes, and a dashed line means the node's route is not reported. Moving dots are packets on your own links.</p>
+  </section>
+
+  <section>
+    <h2>Direct nodes</h2>
+    <div class="scroll"><table id="direct"><thead><tr>
+      <th>Node</th><th>Signal, last 5 min</th><th>Round trip</th><th>Lost pings</th><th>Connected for</th><th>Drops, 5 min</th><th>Received</th><th>Sent</th><th>Waiting</th><th>Last heard</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Relayed nodes</h2>
+    <div class="scroll"><table id="relayed"><thead><tr>
+      <th>Node</th><th>Reached through</th><th>Hops</th><th>Round trip</th><th>Lost pings</th><th>Last heard</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <div class="pair">
+    <section>
+      <h2>Packets per second</h2>
+      <p class="key"><span class="in">Received</span><span class="out">Sent</span></p>
+      <div id="chart-box"><svg id="chart" role="img" aria-label="Packets per second over the last five minutes" tabindex="0"></svg><div id="tip" hidden></div></div>
+    </section>
+    <section>
+      <h2>Events</h2>
+      <ol id="events"></ol>
+    </section>
+  </div>
+
+  <section>
+    <h2>Packets since start</h2>
+    <div class="scroll"><table id="types"><thead><tr><th>Type</th><th>Received</th><th>Sent</th></tr></thead><tbody></tbody></table></div>
+    <p class="hint" id="extra"></p>
+  </section>
+</main>
+<script src="/static/diagnostics.js"></script>
+</body>
+</html>

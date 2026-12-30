@@ -11,5 +11,4 @@ class Identity:
     def __init__(self) -> None:
         self.noise_key = X25519PrivateKey.generate()
         self.signing_key = Ed25519PrivateKey.generate()
-        self.geo_seed = secrets.token_bytes(32)
         self.nickname = f"anon{secrets.randbelow(9000) + 1000}"
