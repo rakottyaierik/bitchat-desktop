@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>bitchat for computers — Bluetooth mesh chat on your desktop</title>
+  <meta name="description" content="A privacy-focused Python desktop client for the bitchat Bluetooth mesh. Chat with phones nearby, relay messages, no accounts, no internet, nothing stored." />
+  <meta name="theme-color" content="#0b0f14" />
+
+  <!-- Open Graph -->
+  <meta property="og:title" content="bitchat for computers" />
+  <meta property="og:description" content="Desktop Bluetooth mesh chat that speaks the same protocol as the official iOS & Android apps. Ephemeral, no internet, no history replay." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://rakottyaierik.github.io/bitchat-desktop/" />
+
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --bg-elevated: #12181f;
+      --bg-card: #161e27;
+      --border: #243041;
+      --text: #e8eef6;
+      --text-muted: #8b9cb3;
+      --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --green: #22c55e;
+      --orange: #f59e0b;
+      --red: #ef4444;
+      --radius: 12px;
+      --font: "Inter", system-ui, -apple-system, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { color: var(--accent-hover); }
+
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 1.5rem;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 15, 20, 0.85);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 64px;
+    }
+
+    .logo {
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .logo span { color: var(--accent); }
+
+    .nav-links {
+      display: flex;
+      gap: 1.75rem;
+      font-size: 0.95rem;
+    }
+
+    .nav-links a { color: var(--text-muted); }
+    .nav-links a:hover { color: var(--text); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.7rem 1.25rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.95rem;
+      border: none;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: white;
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      color: white;
+    }
+
+    .btn-outline {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-outline:hover {
+      border-color: var(--text-muted);
+      background: var(--bg-elevated);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 5.5rem 0 4.5rem;
+      text-align: center;
+    }
+
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      padding: 0.35rem 0.9rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin-bottom: 1.75rem;
+    }
+
+    .hero-badge .dot {
+      width: 8px;
+      height: 8px;
+      background: var(--green);
+      border-radius: 50%;
+    }
+
+    h1 {
+      font-size: clamp(2.4rem, 5vw, 3.6rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+      margin-bottom: 1.25rem;
+    }
+
+    .hero-sub {
+      font-size: 1.25rem;
+      color: var(--text-muted);
+      max-width: 640px;
+      margin: 0 auto 2.5rem;
+    }
+
+    .hero-actions {
+      display: flex;
+      gap: 1rem;
+      justify-content: center;
+      flex-wrap: wrap;
+      margin-bottom: 3rem;
+    }
+
+    .hero-meta {
+      display: flex;
+      justify-content: center;
+      gap: 2rem;
+      font-size: 0.9rem;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    .hero-meta strong { color: var(--text); }
+
+    /* Sections */
+    section {
+      padding: 4.5rem 0;
+    }
+
+    .section-title {
+      font-size: 1.85rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.75rem;
+    }
+
+    .section-lead {
+      color: var(--text-muted);
+      font-size: 1.1rem;
+      max-width: 560px;
+      margin-bottom: 2.75rem;
+    }
+
+    /* Feature grid */
+    .features {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .feature-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      transition: border-color 0.15s;
+    }
+
+    .feature-card:hover {
+      border-color: #334155;
+    }
+
+    .feature-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: rgba(59, 130, 246, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.25rem;
+      margin-bottom: 1rem;
+    }
+
+    .feature-card h3 {
+      font-size: 1.1rem;
+      margin-bottom: 0.4rem;
+    }
+
+    .feature-card p {
+      color: var(--text-muted);
+      font-size: 0.95rem;
+    }
+
+    /* Privacy callout */
+    .privacy {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 2.5rem;
+      margin: 1rem 0;
+    }
+
+    .privacy h2 {
+      font-size: 1.6rem;
+      margin-bottom: 1rem;
+    }
+
+    .privacy-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1.5rem;
+      margin-top: 1.75rem;
+    }
+
+    .privacy-item h4 {
+      font-size: 0.95rem;
+      margin-bottom: 0.3rem;
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .privacy-item p {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+
+    /* Comparison table */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.95rem;
+    }
+
+    th, td {
+      padding: 0.9rem 1.1rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      background: var(--bg-elevated);
+      font-weight: 600;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    .yes { color: var(--green); }
+    .no  { color: var(--text-muted); }
+    .partial { color: var(--orange); }
+
+    /* Install */
+    .install-box {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.75rem;
+      font-family: ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, monospace;
+      font-size: 0.95rem;
+      overflow-x: auto;
+    }
+
+    .install-box .comment { color: #64748b; }
+    .install-box .cmd { color: #93c5fd; }
+
+    /* Platforms */
+    .platforms {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .platform-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+    }
+
+    .platform-card h3 {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.6rem;
+    }
+
+    .badge {
+      font-size: 0.7rem;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .badge-good { background: rgba(34, 197, 94, 0.15); color: var(--green); }
+    .badge-limited { background: rgba(245, 158, 11, 0.15); color: var(--orange); }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 3rem 0 2.5rem;
+      margin-top: 2rem;
+    }
+
+    .footer-grid {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 2rem;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 1.5rem;
+      font-size: 0.9rem;
+    }
+
+    .footer-links a { color: var(--text-muted); }
+    .footer-links a:hover { color: var(--text); }
+
+    .footer-copy {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      margin-top: 2rem;
+    }
+
+    /* Responsive */
+    @media (max-width: 700px) {
+      .nav-links { display: none; }
+      .hero { padding: 3.5rem 0 3rem; }
+      h1 { font-size: 2.1rem; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Header -->
+  <header>
+    <div class="container nav">
+      <div class="logo">bitchat<span>.desktop</span></div>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/rakottyaierik/bitchat-desktop">GitHub</a>
+      </nav>
+      <a href="https://github.com/rakottyaierik/bitchat-desktop" class="btn btn-primary">View on GitHub</a>
+    </div>
+  </header>
+
+  <!-- Hero -->
+  <section class="hero">
+    <div class="container">
+      <div class="hero-badge">
+        <span class="dot"></span>
+        Speaks the same Bluetooth protocol as the official apps
+      </div>
+
+      <h1>Bluetooth mesh chat<br>for your computer</h1>
+
+      <p class="hero-sub">
+        A Python desktop node that appears in the people list of nearby phones,
+        chats with them, and relays their messages — with stronger privacy defaults
+        than the mobile apps.
+      </p>
+
+      <div class="hero-actions">
+        <a href="#install" class="btn btn-primary">Get started</a>
+        <a href="https://github.com/rakottyaierik/bitchat-desktop" class="btn btn-outline">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
+          Source code
+        </a>
+      </div>
+
+      <div class="hero-meta">
+        <div><strong>No accounts</strong> · No phone numbers</div>
+        <div><strong>No internet</strong> required while running</div>
+        <div><strong>Nothing stored</strong> on disk</div>
+        <div><strong>MIT</strong> licensed</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Features -->
+  <section id="features">
+    <div class="container">
+      <h2 class="section-title">What it does</h2>
+      <p class="section-lead">
+        Full protocol compatibility with the official bitchat apps, plus desktop-specific strengths.
+      </p>
+
+      <div class="features">
+        <div class="feature-card">
+          <div class="feature-icon">📡</div>
+          <h3>Public mesh chat</h3>
+          <p>Signed messages on the local Bluetooth mesh. You only see what is said while you are present — no history dump when someone joins.</p>
+        </div>
+
+        <div class="feature-card">
+          <div class="feature-icon">🔒</div>
+          <h3>Private messages</h3>
+          <p>End-to-end encrypted with delivered and read receipts. Same 255-byte limit as the phone apps.</p>
+        </div>
+
+        <div class="feature-card">
+          <div class="feature-icon">🔄</div>
+          <h3>Full relaying</h3>
+          <p>Carries everything the phones expect a node to forward, including encrypted traffic this computer cannot read.</p>
+        </div>
+
+        <div class="feature-card">
+          <div class="feature-icon">🖼️</div>
+          <h3>Pictures & files</h3>
+          <p>Send small JPEGs. Received pictures, voice notes and files can be opened directly from the interface.</p>
+        </div>
+
+        <div class="feature-card">
+          <div class="feature-icon">📊</div>
+          <h3>Live diagnostics</h3>
+          <p>Real-time view of direct and relayed nodes, a mesh map, signal strength, round-trip times, drops and packet counts. Pings only while the page is open.</p>
+        </div>
+
+        <div class="feature-card">
+          <div class="feature-icon">🔔</div>
+          <h3>Smart alerts</h3>
+          <p>Sound + flash for new messages. Configurable per chat (private on, public off by default). Optional desktop notifications that never include names or text.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Privacy -->
+  <section id="privacy">
+    <div class="container">
+      <div class="privacy">
+        <h2>Stronger privacy by design</h2>
+        <p style="color: var(--text-muted); max-width: 640px;">
+          The official phone apps will hand hours of public message history to anyone who joins the mesh.
+          This desktop version deliberately does not.
+        </p>
+
+        <div class="privacy-grid">
+          <div class="privacy-item">
+            <h4>🚫 No history replay</h4>
+            <p>Newly joined or wiped devices receive nothing old from this node. Only live traffic is relayed.</p>
+          </div>
+          <div class="privacy-item">
+            <h4>🧠 Memory only</h4>
+            <p>Every start creates fresh keys, a new peer ID and a random name. Stopping the app erases everything.</p>
+          </div>
+          <div class="privacy-item">
+            <h4>🌐 Zero internet</h4>
+            <p>No location channels, no Nostr, no outbound connections while running. Pure local mesh.</p>
+          </div>
+          <div class="privacy-item">
+            <h4>🔕 Private notifications</h4>
+            <p>Desktop notifications (if enabled) only say that a message arrived — never names or content.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Comparison -->
+  <section>
+    <div class="container">
+      <h2 class="section-title">Compared with the official apps</h2>
+      <p class="section-lead">What this desktop node does and does not do.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Capability</th>
+              <th>This desktop version</th>
+              <th>Official iOS / Android</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Public mesh chat</td>
+              <td class="yes">✓ (no history replay)</td>
+              <td class="yes">✓ (replays recent history)</td>
+            </tr>
+            <tr>
+              <td>Private E2E messages</td>
+              <td class="yes">✓</td>
+              <td class="yes">✓</td>
+            </tr>
+            <tr>
+              <td>Message relaying</td>
+              <td class="yes">✓</td>
+              <td class="yes">✓</td>
+            </tr>
+            <tr>
+              <td>Pictures / files</td>
+              <td class="yes">✓</td>
+              <td class="yes">✓</td>
+            </tr>
+            <tr>
+              <td>Live diagnostics + mesh map</td>
+              <td class="yes">✓</td>
+              <td class="no">—</td>
+            </tr>
+            <tr>
+              <td>Internet / geohash channels</td>
+              <td class="no">— (deliberately removed)</td>
+              <td class="yes">✓</td>
+            </tr>
+            <tr>
+              <td>Private groups, boards, live voice</td>
+              <td class="partial">Relays the packets only</td>
+              <td class="yes">✓</td>
+            </tr>
+            <tr>
+              <td>Favourites, QR, Cashu, Tor</td>
+              <td class="no">—</td>
+              <td class="yes">✓</td>
+            </tr>
+            <tr>
+              <td>Persistent identity / history</td>
+              <td class="no">Ephemeral by design</td>
+              <td class="yes">Stored on device</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Platforms -->
+  <section id="platforms">
+    <div class="container">
+      <h2 class="section-title">Platform support</h2>
+      <p class="section-lead">Bluetooth behaviour differs by operating system.</p>
+
+      <div class="platforms">
+        <div class="platform-card">
+          <h3>Windows <span class="badge badge-good">Best</span></h3>
+          <p style="color: var(--text-muted); font-size: 0.95rem;">
+            Finds phones and can be found by them. Full two-way discovery.
+            Note: phones may see the computer’s Bluetooth name (the official apps avoid broadcasting a name).
+          </p>
+        </div>
+
+        <div class="platform-card">
+          <h3>macOS <span class="badge badge-limited">Limited</span></h3>
+          <p style="color: var(--text-muted); font-size: 0.95rem;">
+            Can find and connect to phones, but does not advertise.
+            Two macOS machines cannot link to each other without a phone or Windows PC in between.
+            Currently untested in depth.
+          </p>
+        </div>
+
+        <div class="platform-card">
+          <h3>Linux <span class="badge badge-limited">Limited</span></h3>
+          <p style="color: var(--text-muted); font-size: 0.95rem;">
+            Same constraints as macOS: discovery works toward phones, but advertising is missing.
+            Untested.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Install -->
+  <section id="install">
+    <div class="container">
+      <h2 class="section-title">Get started</h2>
+      <p class="section-lead">
+        Requires Python 3.11+ and Bluetooth turned on. The first run creates a local virtual environment automatically.
+      </p>
+
+      <div class="install-box">
+        <span class="comment"># Clone and run</span><br>
+        <span class="cmd">git clone https://github.com/rakottyaierik/bitchat-desktop.git</span><br>
+        <span class="cmd">cd bitchat-desktop</span><br>
+        <span class="cmd">python run.py</span><br><br>
+        <span class="comment"># The page opens at http://127.0.0.1:8765</span><br>
+        <span class="comment"># Press Ctrl+C in the terminal to leave the mesh</span>
+      </div>
+
+      <p style="margin-top: 1.5rem; color: var(--text-muted); font-size: 0.95rem;">
+        Optional flags: <code>--port 9000</code>, <code>--no-browser</code>, <code>--no-radio</code>, <code>-v</code> (verbose radio logging).
+      </p>
+
+      <p style="margin-top: 1rem; color: var(--text-muted); font-size: 0.95rem;">
+        For development / tests after the first run:
+      </p>
+      <div class="install-box" style="margin-top: 0.75rem;">
+        <span class="comment"># Windows</span><br>
+        <span class="cmd">.venv\Scripts\python -m pip install pytest</span><br>
+        <span class="cmd">.venv\Scripts\python -m pytest</span><br><br>
+        <span class="comment"># macOS / Linux</span><br>
+        <span class="cmd">.venv/bin/python -m pip install pytest</span><br>
+        <span class="cmd">.venv/bin/python -m pytest</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer>
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="logo" style="margin-bottom: 0.5rem;">bitchat<span>.desktop</span></div>
+          <p style="color: var(--text-muted); font-size: 0.95rem; max-width: 320px;">
+            An independent desktop implementation of the bitchat Bluetooth mesh protocol.
+          </p>
+        </div>
+
+        <div class="footer-links">
+          <a href="https://github.com/rakottyaierik/bitchat-desktop">GitHub</a>
+          <a href="https://github.com/rakottyaierik/bitchat-desktop/blob/main/LICENSE">License (MIT)</a>
+          <a href="https://github.com/permissionlesstech/bitchat">Upstream (iOS)</a>
+          <a href="https://github.com/permissionlesstech/bitchat-android">Upstream (Android)</a>
+        </div>
+      </div>
+
+      <p class="footer-copy">
+        Built by Erik Rakottyai · Not affiliated with permissionlesstech or Block, Inc.
+      </p>
+    </div>
+  </footer>
+
+</body>
+</html>
