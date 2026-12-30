@@ -39,10 +39,19 @@ This cannot reach what is already elsewhere: other people's devices keep the mes
 
 Because your identity changes, people see you as a stranger after every restart, blocks have to be set again, and a private message sent to your previous identity cannot reach you.
 
+
 ## Tests
 
-    .venv/Scripts/python -m pip install pytest
-    .venv/Scripts/python -m pytest
+After the first run has created `.venv`:
+
+```bash
+# Windows
+.venv\Scripts\python -m pip install pytest
+.venv\Scripts\python -m pytest
+
+# macOS / Linux
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest
 
 The tests check the wire format against the vectors upstream publishes for its own apps, and run meshes of several simulated nodes.
 
