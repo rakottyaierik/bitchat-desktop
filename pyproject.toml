@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitchat-desktop"
+version = "0.1.0"
+description = "Computer version of the official bitchat app by permissionlesstech"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "Erik Rakottyai" }
+]
+dependencies = [
+    "aiohttp>=3.11",
+    "bleak>=3.0",
+    "cryptography>=44",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+bitchat = "bitchat_desktop.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bitchat_desktop*"]
+
+[tool.setuptools.package-data]
+bitchat_desktop = ["static/*", "relays.csv"]
